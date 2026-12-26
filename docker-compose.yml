@@ -1,0 +1,22 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "3000:3000"
+    environment:
+      DATABASE_URL: "file:/app/backend/prisma/dev.db"
+      JWT_SECRET: "${JWT_SECRET:-development-only-replace-me}"
+      PORT: "3000"
+    volumes:
+      - twiggy-data:/app/backend/prisma
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3001:3000"
+    environment:
+      NEXT_PUBLIC_API_URL: "http://localhost:3000"
+volumes:
+  twiggy-data:
