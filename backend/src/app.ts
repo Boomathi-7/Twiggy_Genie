@@ -23,6 +23,7 @@ import {
   getOrderTracking,
   getRestaurant,
   getTimeAwareSuggestions,
+  listGroupCarts,
   listNotifications,
   listOrders,
   joinGroupCart,
@@ -480,6 +481,10 @@ app.delete("/api/cart/items/:dishId", asyncRoute(async (req, res) => {
   res.json(formatCart(cart));
 }));
 
+app.get("/api/group-carts", asyncRoute(async (_req, res) => {
+  res.json({ groupCarts: await listGroupCarts(getAuthenticatedUser(res).id) });
+}));
+
 app.post("/api/group-carts", asyncRoute(async (req, res) => {
   const body = z.object({ cartId: cartIdSchema }).parse(req.body ?? {});
   res.status(201).json(await createGroupCart(getAuthenticatedUser(res), body.cartId));
@@ -579,7 +584,7 @@ app.get("/api/orders/:id/events", asyncRoute(async (req, res) => {
     const order = await getOrderTracking(user.id, orderId);
     res.write(`event: order\ndata: ${JSON.stringify(order)}\n\n`);
   };
-  const unsubscribe = subscribeToOrder(user.id, orderId, () => {
+  const unsubscribe = subscribeToOrder(initialOrder.userId, orderId, () => {
     void sendUpdate().catch((error: unknown) => {
       console.error("Order event stream update failed.", error);
       res.end();

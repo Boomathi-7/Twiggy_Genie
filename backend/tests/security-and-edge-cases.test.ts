@@ -491,4 +491,61 @@ describe("Security, edge cases, and MCP interoperability", () => {
     const restaurantIds = new Set(cart.body.items.map((item: { restaurantId: string }) => item.restaurantId));
     expect(restaurantIds.size).toBeLessThanOrEqual(1);
   });
+
+  it("makes active group carts and placed group orders visible to both owner and joined contributors (read-only for contributors)", async () => {
+    const owner = await createUser({ address: "99 Private Host Lane", city: "Bengaluru", budget: null });
+    const member = await createUser({ diet: "veg", city: "Bengaluru", budget: null });
+    const outsider = await createUser({ city: "Bengaluru", budget: null });
+
+    const ownerAuth = { Authorization: `Bearer ${owner.token}` };
+    const memberAuth = { Authorization: `Bearer ${member.token}` };
+    const outsiderAuth = { Authorization: `Bearer ${outsider.token}` };
+
+    const created = await request(app).post("/api/group-carts").set(ownerAuth).send({});
+    expect(created.status).toBe(201);
+    const shareToken = created.body.shareToken as string;
+    expect(created.body.role).toBe("OWNER");
+
+    const joined = await request(app).post("/api/group-carts/join").set(memberAuth).send({ shareToken });
+    expect(joined.status).toBe(200);
+    expect(joined.body.role).toBe("MEMBER");
+
+    // GET /api/group-carts shows active group cart to BOTH owner and member, not outsider
+    const ownerGroups = await request(app).get("/api/group-carts").set(ownerAuth);
+    const memberGroups = await request(app).get("/api/group-carts").set(memberAuth);
+    const outsiderGroups = await request(app).get("/api/group-carts").set(outsiderAuth);
+    expect(ownerGroups.body.groupCarts.some((g: { shareToken: string; role: string }) => g.shareToken === shareToken && g.role === "OWNER")).toBe(true);
+    expect(memberGroups.body.groupCarts.some((g: { shareToken: string; role: string }) => g.shareToken === shareToken && g.role === "MEMBER")).toBe(true);
+    expect(outsiderGroups.body.groupCarts).toHaveLength(0);
+
+    // Member adds veg dish; owner completes checkout
+    expect((await request(app).post(`/api/group-carts/${shareToken}/items`).set(memberAuth).send({ dishId: "D0001", quantity: 1 })).status).toBe(200);
+    const preview = await request(app).post("/api/cart/preview").set(ownerAuth).send({ cartId: created.body.cart.id });
+    expect(preview.status).toBe(200);
+    const intent = await request(app).post("/api/payments/intent").set(ownerAuth).send({ confirmationId: preview.body.confirmationId });
+    expect(intent.status).toBe(201);
+    const paid = await request(app).post("/api/payments/verify").set(ownerAuth).send({ paymentId: intent.body.paymentId, outcome: "success" });
+    expect(paid.status).toBe(200);
+    const orderId = paid.body.order.id as string;
+
+    // Owner sees order with full details & OWNER role
+    const ownerOrders = await request(app).get("/api/orders").set(ownerAuth);
+    const ownerOrder = ownerOrders.body.orders.find((o: { id: string }) => o.id === orderId);
+    expect(ownerOrder).toMatchObject({ isGroupOrder: true, accessRole: "OWNER", deliveryAddress: "99 Private Host Lane" });
+
+    // Member sees placed group order read-only with host's private delivery address stripped
+    const memberOrders = await request(app).get("/api/orders").set(memberAuth);
+    const memberOrder = memberOrders.body.orders.find((o: { id: string }) => o.id === orderId);
+    expect(memberOrder).toMatchObject({ isGroupOrder: true, accessRole: "MEMBER", deliveryAddress: "", deliveryLat: null, deliveryLng: null });
+
+    // Member can track, but CANNOT cancel
+    const memberTrack = await request(app).get(`/api/orders/${orderId}/track`).set(memberAuth);
+    expect(memberTrack.status).toBe(200);
+    expect(memberTrack.body.accessRole).toBe("MEMBER");
+    expect((await request(app).post(`/api/orders/${orderId}/cancel`).set(memberAuth).send({})).status).toBe(404);
+
+    // Outsider cannot see or track the group order
+    expect((await request(app).get("/api/orders").set(outsiderAuth)).body.orders).toHaveLength(0);
+    expect((await request(app).get(`/api/orders/${orderId}/track`).set(outsiderAuth)).status).toBe(404);
+  });
 });

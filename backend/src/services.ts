@@ -33,7 +33,52 @@ const ORDER_INCLUDE = {
   payment: true,
   statusHistory: { orderBy: { createdAt: "asc" as const } },
   reminder: true,
+  cart: {
+    select: {
+      groupCart: {
+        select: {
+          ownerUserId: true,
+          owner: { select: { name: true, email: true } },
+          members: { select: { userId: true } },
+        },
+      },
+    },
+  },
 };
+
+function safeOwnerName(owner: { name: string | null; email: string | null } | undefined): string {
+  const saved = owner?.name?.trim();
+  if (saved) return saved;
+  return owner?.email?.split("@")[0]
+    .split(/[._-]+/)
+    .filter(Boolean)
+    .map((part) => `${part.charAt(0).toUpperCase()}${part.slice(1)}`)
+    .join(" ") || "Group host";
+}
+
+function presentOrder(order: OrderWithDetails, viewerUserId: string) {
+  const { cart, ...rest } = order;
+  const groupCart = cart?.groupCart ?? null;
+  const isOwner = order.userId === viewerUserId;
+  const accessRole = isOwner ? "OWNER" : "MEMBER";
+  return {
+    ...rest,
+    ...(isOwner ? {} : { deliveryAddress: "", deliveryLat: null, deliveryLng: null }),
+    isGroupOrder: Boolean(groupCart),
+    accessRole,
+    groupOwnerName: groupCart ? safeOwnerName(groupCart.owner) : null,
+    groupMemberCount: groupCart ? groupCart.members.length : 0,
+  };
+}
+
+function orderAccessWhere(userId: string): Prisma.OrderWhereInput {
+  return {
+    OR: [
+      { userId },
+      { cart: { groupCart: { members: { some: { userId } } } } },
+    ],
+  };
+}
 const GROUP_CART_INCLUDE = {
   cart: { include: CART_INCLUDE },
   owner: true,
@@ -519,15 +564,45 @@ function validateGroupCartProfiles(cart: CartWithItems, profiles: UserProfile[])
   }
 }
 
+export async function listGroupCarts(userId: string) {
+  const now = new Date();
+  const groups = await prisma.groupCart.findMany({
+    where: {
+      active: true,
+      expiresAt: { gt: now },
+      OR: [
+        { ownerUserId: userId },
+        { members: { some: { userId } } },
+      ],
+    },
+    include: GROUP_CART_INCLUDE,
+    orderBy: { createdAt: "desc" },
+  });
+  return groups.map((group) => ({
+    shareToken: group.shareToken,
+    expiresAt: group.expiresAt,
+    role: group.ownerUserId === userId ? "OWNER" as const : "MEMBER" as const,
+    ownerName: safeOwnerName(group.owner),
+    memberCount: group.members.length,
+    cart: formatCart(group.cart),
+  }));
+}
+
 export async function createGroupCart(user: AuthenticatedUser, cartId?: string) {
   const cart = await getActiveCartFor(user.id, cartId);
   if (cart.items.length) await validateCart(cart, user);
-  const existing = await prisma.groupCart.findUnique({ where: { cartId: cart.id } });
+  const existing = await prisma.groupCart.findUnique({
+    where: { cartId: cart.id },
+    include: GROUP_CART_INCLUDE,
+  });
   if (existing?.active && existing.expiresAt > new Date()) {
     return {
       shareToken: existing.shareToken,
       expiresAt: existing.expiresAt,
-      cart: formatCart(cart),
+      role: "OWNER" as const,
+      ownerName: safeOwnerName(existing.owner),
+      memberCount: existing.members.length,
+      cart: formatCart(existing.cart),
     };
   }
   const shareToken = randomUUID();
@@ -546,7 +621,14 @@ export async function createGroupCart(user: AuthenticatedUser, cartId?: string) 
       include: GROUP_CART_INCLUDE,
     });
   });
-  return { shareToken: group.shareToken, expiresAt: group.expiresAt, cart: formatCart(group.cart) };
+  return {
+    shareToken: group.shareToken,
+    expiresAt: group.expiresAt,
+    role: "OWNER" as const,
+    ownerName: safeOwnerName(group.owner),
+    memberCount: group.members.length,
+    cart: formatCart(group.cart),
+  };
 }
 
 export async function joinGroupCart(user: AuthenticatedUser, shareToken: string) {
@@ -567,12 +649,31 @@ export async function joinGroupCart(user: AuthenticatedUser, shareToken: string)
       update: {},
     });
   }
-  return { shareToken, expiresAt: group.expiresAt, cart: formatCart(group.cart) };
+  const refreshed = await prisma.groupCart.findUnique({
+    where: { id: group.id },
+    include: GROUP_CART_INCLUDE,
+  });
+  const active = refreshed ?? group;
+  return {
+    shareToken,
+    expiresAt: active.expiresAt,
+    role: active.ownerUserId === user.id ? "OWNER" as const : "MEMBER" as const,
+    ownerName: safeOwnerName(active.owner),
+    memberCount: active.members.length,
+    cart: formatCart(active.cart),
+  };
 }
 
 export async function viewGroupCart(userId: string, shareToken: string) {
   const group = await loadGroupCartForUser(shareToken, userId);
-  return { shareToken, expiresAt: group.expiresAt, cart: formatCart(group.cart) };
+  return {
+    shareToken,
+    expiresAt: group.expiresAt,
+    role: group.ownerUserId === userId ? "OWNER" as const : "MEMBER" as const,
+    ownerName: safeOwnerName(group.owner),
+    memberCount: group.members.length,
+    cart: formatCart(group.cart),
+  };
 }
 
 export async function addGroupCartItem(
@@ -759,7 +860,7 @@ export async function verifyDevelopmentPayment(
     return {
       status: PaymentStatus.SUCCEEDED,
       paymentId: ownedPayment.id,
-      order: ownedPayment.order,
+      order: presentOrder(ownedPayment.order, user.id),
       confirmationMessage: `Your order has been confirmed! Your food is expected to arrive in approximately ${ownedPayment.order.etaMinutes} minutes.`,
     };
   }
@@ -790,7 +891,7 @@ export async function verifyDevelopmentPayment(
       return {
         status: PaymentStatus.SUCCEEDED,
         paymentId: result.id,
-        order: result.order,
+        order: presentOrder(result.order, user.id),
         confirmationMessage: `Your order has been confirmed! Your food is expected to arrive in approximately ${result.order.etaMinutes} minutes.`,
       };
     }
@@ -917,42 +1018,48 @@ export async function verifyDevelopmentPayment(
   return {
     status: PaymentStatus.SUCCEEDED,
     paymentId: ownedPayment.id,
-    order,
+    order: presentOrder(order, user.id),
     confirmationMessage: `Your order has been confirmed! Your food is expected to arrive in approximately ${order.etaMinutes} minutes.`,
   };
 }
 
 export async function trackOrder(userId: string, orderId: string) {
   const order = await prisma.order.findFirst({
-    where: { id: orderId, userId },
+    where: {
+      id: orderId,
+      ...orderAccessWhere(userId),
+    },
     include: ORDER_INCLUDE,
   });
   if (!order) throw new AppError("Order not found.", 404, "NOT_FOUND");
-  return order;
+  return presentOrder(order, userId);
 }
 
 export type OrderScope = "all" | "active" | "history";
 
 export async function listOrders(userId: string, scope: OrderScope = "all", now = new Date()) {
   const where: Prisma.OrderWhereInput = {
-    userId,
-    AND: [{
-      OR: [
-        { paymentStatus: { not: PaymentStatus.PENDING } },
-        { createdAt: { gte: new Date(now.getTime() - 30 * 60_000) } },
-      ],
-    }],
+    AND: [
+      orderAccessWhere(userId),
+      {
+        OR: [
+          { paymentStatus: { not: PaymentStatus.PENDING } },
+          { createdAt: { gte: new Date(now.getTime() - 30 * 60_000) } },
+        ],
+      },
+    ],
   };
   if (scope === "active") {
     where.status = { notIn: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] };
   } else if (scope === "history") {
     where.status = { in: [OrderStatus.DELIVERED, OrderStatus.CANCELLED] };
   }
-  return prisma.order.findMany({
+  const orders = await prisma.order.findMany({
     where,
     include: ORDER_INCLUDE,
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
   });
+  return orders.map((order) => presentOrder(order, userId));
 }
 
 export async function getUsualDishes(user: AuthenticatedUser, restaurantQuery?: string, targetHour?: number) {
@@ -1025,7 +1132,7 @@ export async function getOrderTracking(userId: string, orderId: string, now = ne
 
 export async function trackLatestOrder(userId: string) {
   const order = await prisma.order.findFirst({
-    where: { userId },
+    where: orderAccessWhere(userId),
     orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     select: { id: true },
   });
@@ -1134,7 +1241,7 @@ export async function applyOrderStatusUpdate(orderId: string, nextStatus: OrderS
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 
   if (result.changed) publishOrderUpdate(result.order.userId, result.order.id);
-  return result.order;
+  return presentOrder(result.order, result.order.userId);
 }
 
 export async function cancelOrder(userId: string, orderId: string) {
@@ -1179,7 +1286,7 @@ export async function cancelOrder(userId: string, orderId: string) {
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 
   if (result.changed) publishOrderUpdate(userId, orderId);
-  return result.order;
+  return presentOrder(result.order, userId);
 }
 
 export async function cancelLatestOrder(userId: string) {

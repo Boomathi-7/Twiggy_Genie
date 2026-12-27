@@ -9,6 +9,7 @@ type DishOption = { id: string; name: string; price: number; prepMinutes: number
 type RestaurantOption = { id: string; name: string; cuisine?: string; rating?: number; isOpen?: boolean; etaMinutes?: number };
 type Cart = { id?: string; restaurant: { id: string; name: string } | null; items: Array<{ dishId: string; name: string; quantity: number; unitPrice: number }>; subtotal: number };
 type GroupCart = Cart & { id: string };
+type GroupCartSummary = { shareToken: string; expiresAt: string; role: "OWNER" | "MEMBER"; ownerName: string; memberCount: number; cart: GroupCart };
 type Preview = { confirmationId: string; restaurant: { name: string }; items: Array<{ name: string; quantity: number; unitPrice: number }>; subtotal: number; etaMinutes: number; confirmationThreshold: boolean };
 type Order = {
   id: string;
@@ -23,6 +24,10 @@ type Order = {
   restaurant: { id: string; name: string };
   items: Array<{ name: string; quantity: number; unitPrice: number }>;
   statusHistory: Array<{ status: string; createdAt: string }>;
+  isGroupOrder?: boolean;
+  accessRole?: "OWNER" | "MEMBER";
+  groupOwnerName?: string | null;
+  groupMemberCount?: number;
 };
 type AppNotification = { id: string; title: string; message: string; type: string; isRead: boolean; createdAt: string };
 type SavedConversation = { id: string; title: string; updatedAt: string };
@@ -93,6 +98,9 @@ export default function Home() {
   const [isListening, setIsListening] = useState(false);
   const [timeSuggestions, setTimeSuggestions] = useState<DishOption[]>([]);
   const [groupShareToken, setGroupShareToken] = useState("");
+  const [groupRole, setGroupRole] = useState<"OWNER" | "MEMBER" | null>(null);
+  const [groupOwnerName, setGroupOwnerName] = useState("");
+  const [groupCarts, setGroupCarts] = useState<GroupCartSummary[]>([]);
   const [groupJoinInput, setGroupJoinInput] = useState("");
   const [groupCart, setGroupCart] = useState<GroupCart | null>(null);
   const [groupDishQuery, setGroupDishQuery] = useState("");
@@ -216,37 +224,39 @@ export default function Home() {
       .catch(() => setTimeSuggestions([]));
   }, [token]);
 
+  const refreshGroupCarts = useCallback(async () => {
+    if (!token) return;
+    const response = await fetch(`${API}/api/group-carts`, { headers: { Authorization: `Bearer ${token}` } });
+    const data = await response.json() as { groupCarts?: GroupCartSummary[] };
+    if (response.ok) setGroupCarts(data.groupCarts ?? []);
+  }, [token]);
+
   useEffect(() => {
     if (!token || !accountId) return;
-    if (new URLSearchParams(window.location.search).has("group")) return;
-    const storageKey = groupStorageKey(accountId);
-    const savedShareToken = localStorage.getItem(storageKey);
-    if (!savedShareToken) return;
     let cancelled = false;
-    fetch(`${API}/api/group-carts/${encodeURIComponent(savedShareToken)}`, {
-      headers: { Authorization: `Bearer ${token}` },
-    }).then(async (response) => {
-      const data = await response.json() as { shareToken?: string; cart?: GroupCart; message?: string };
-      if (response.status === 403 || response.status === 404) {
-        localStorage.removeItem(storageKey);
-        if (!cancelled) {
-          setGroupShareToken("");
-          setGroupCart(null);
-          setGroupJoinInput("");
+    fetch(`${API}/api/group-carts`, { headers: { Authorization: `Bearer ${token}` } })
+      .then(async (response) => {
+        const data = await response.json() as { groupCarts?: GroupCartSummary[] };
+        if (!response.ok || cancelled) return;
+        const list = data.groupCarts ?? [];
+        setGroupCarts(list);
+        if (new URLSearchParams(window.location.search).has("group")) return;
+        const storageKey = groupStorageKey(accountId);
+        const savedShareToken = localStorage.getItem(storageKey);
+        const active = (savedShareToken ? list.find((entry) => entry.shareToken === savedShareToken) : undefined) ?? list[0];
+        if (savedShareToken && !list.some((entry) => entry.shareToken === savedShareToken)) {
+          localStorage.removeItem(storageKey);
         }
-        return;
-      }
-      if (!response.ok || !data.cart) throw new Error(data.message || "Could not restore the group order.");
-      if (!cancelled) {
-        setGroupShareToken(savedShareToken);
-        setGroupJoinInput(savedShareToken);
-        setGroupCart(data.cart);
-        setActiveView("profile");
-        setGroupNotice("Your active group order was restored.");
-      }
-    }).catch((error: unknown) => {
-      if (!cancelled) setGroupNotice(error instanceof Error ? error.message : "Could not restore the group order.");
-    });
+        if (active) {
+          setGroupShareToken(active.shareToken);
+          setGroupRole(active.role);
+          setGroupOwnerName(active.ownerName);
+          setGroupJoinInput(active.shareToken);
+          setGroupCart(active.cart);
+          localStorage.setItem(storageKey, active.shareToken);
+        }
+      })
+      .catch(() => undefined);
     return () => { cancelled = true; };
   }, [token, accountId]);
 
@@ -258,18 +268,25 @@ export default function Home() {
         const response = await fetch(`${API}/api/group-carts/${encodeURIComponent(groupShareToken)}`, {
           headers: { Authorization: `Bearer ${token}` },
         });
-        const data = await response.json() as { cart?: GroupCart; message?: string };
+        const data = await response.json() as { cart?: GroupCart; role?: "OWNER" | "MEMBER"; ownerName?: string; message?: string };
         if (response.status === 403 || response.status === 404) {
           localStorage.removeItem(groupStorageKey(accountId));
           if (!cancelled) {
             setGroupShareToken("");
+            setGroupRole(null);
+            setGroupOwnerName("");
             setGroupCart(null);
             setGroupNotice(data.message || "This group order is no longer available.");
+            void refreshGroupCarts();
           }
           return;
         }
         if (!response.ok || !data.cart) throw new Error(data.message || "Could not refresh the group order.");
-        if (!cancelled) setGroupCart(data.cart);
+        if (!cancelled) {
+          setGroupCart(data.cart);
+          if (data.role) setGroupRole(data.role);
+          if (data.ownerName) setGroupOwnerName(data.ownerName);
+        }
       } catch (error) {
         if (!cancelled) setGroupNotice(error instanceof Error ? error.message : "Could not refresh the group order.");
       }
@@ -279,7 +296,7 @@ export default function Home() {
       cancelled = true;
       window.clearInterval(interval);
     };
-  }, [token, accountId, groupShareToken, activeView]);
+  }, [token, accountId, groupShareToken, activeView, refreshGroupCarts]);
 
   const refreshOrders = useCallback(async () => {
     if (!token) return;
@@ -508,12 +525,15 @@ export default function Home() {
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify(cart?.id ? { cartId: cart.id } : {}),
       });
-      const data = await response.json() as { shareToken?: string; cart?: GroupCart; message?: string };
+      const data = await response.json() as { shareToken?: string; role?: "OWNER" | "MEMBER"; ownerName?: string; cart?: GroupCart; message?: string };
       if (!response.ok || !data.shareToken || !data.cart) throw new Error(data.message || "Could not create a group order.");
       setGroupShareToken(data.shareToken);
+      setGroupRole(data.role ?? "OWNER");
+      setGroupOwnerName(data.ownerName ?? accountName);
       localStorage.setItem(groupStorageKey(accountId), data.shareToken);
       setGroupJoinInput(data.shareToken);
       setGroupCart(data.cart);
+      void refreshGroupCarts();
       setGroupNotice("Group order link created. Share it with people who should contribute.");
     } catch (error) {
       setGroupNotice(error instanceof Error ? error.message : "Could not create a group order.");
@@ -533,11 +553,14 @@ export default function Home() {
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
         body: JSON.stringify({ shareToken: groupJoinInput.trim() }),
       });
-      const data = await response.json() as { shareToken?: string; cart?: GroupCart; message?: string };
+      const data = await response.json() as { shareToken?: string; role?: "OWNER" | "MEMBER"; ownerName?: string; cart?: GroupCart; message?: string };
       if (!response.ok || !data.shareToken || !data.cart) throw new Error(data.message || "Could not join the group order.");
       setGroupShareToken(data.shareToken);
+      setGroupRole(data.role ?? "MEMBER");
+      setGroupOwnerName(data.ownerName ?? "");
       localStorage.setItem(groupStorageKey(accountId), data.shareToken);
       setGroupCart(data.cart);
+      void refreshGroupCarts();
       setGroupNotice("You joined the group order. Added dishes are checked against every member's restrictions.");
     } catch (error) {
       setGroupNotice(error instanceof Error ? error.message : "Could not join the group order.");
@@ -684,6 +707,9 @@ export default function Home() {
     setOrdersError("");
     setTrackingError("");
     setGroupShareToken("");
+    setGroupRole(null);
+    setGroupOwnerName("");
+    setGroupCarts([]);
     setGroupJoinInput("");
     setGroupCart(null);
     setGroupDishQuery("");
@@ -975,7 +1001,7 @@ export default function Home() {
             const tracking = activeTrackedOrderId === order.id;
             const progress = orderStages.indexOf(order.status);
             return <article className="order-card" key={order.id}>
-              <div className="order-card-top"><div><strong>{order.restaurant.name}</strong><span>Order {order.id}</span></div><span className={`order-status status-${order.status.toLowerCase()}`}>{statusLabel(order.status)}</span></div>
+              <div className="order-card-top"><div><strong>{order.restaurant.name}</strong><span>Order {order.id}{order.isGroupOrder ? ` · Group order${order.accessRole === "MEMBER" && order.groupOwnerName ? ` · Shared by ${order.groupOwnerName} (read-only)` : ""}` : ""}</span></div><span className={`order-status status-${order.status.toLowerCase()}`}>{statusLabel(order.status)}</span></div>
               <div className="order-items-summary">{order.items.map((item) => `${item.quantity} × ${item.name}`).join(" · ")}</div>
               <div className="order-facts">
                 <div><span>{order.paymentStatus === "SUCCEEDED" ? "Total paid" : "Order total"}</span><strong>₹{order.total}</strong></div>
@@ -1030,6 +1056,20 @@ export default function Home() {
               <label>Invitation code<input value={groupJoinInput} onChange={(event) => setGroupJoinInput(event.target.value)} placeholder="Paste invite code" required /></label>
               <button type="submit" disabled={groupBusy}>{groupBusy ? "Joining…" : "Join group order"}</button>
             </form>
+            {groupCarts.length > 0 && <div className="group-cart-summary">
+              <strong>Your active group orders</strong>
+              {groupCarts.map((entry) => <div className="group-dish-result" key={entry.shareToken}>
+                <span>{entry.role === "OWNER" ? "Host" : `Member · ${entry.ownerName}`} · ₹{entry.cart.subtotal} ({entry.cart.items.length} item{entry.cart.items.length === 1 ? "" : "s"})</span>
+                <button type="button" onClick={() => {
+                  setGroupShareToken(entry.shareToken);
+                  setGroupRole(entry.role);
+                  setGroupOwnerName(entry.ownerName);
+                  setGroupJoinInput(entry.shareToken);
+                  setGroupCart(entry.cart);
+                  localStorage.setItem(groupStorageKey(accountId), entry.shareToken);
+                }}>{groupShareToken === entry.shareToken ? "Viewing" : "Open"}</button>
+              </div>)}
+            </div>}
             {groupShareToken && <div className="group-share">
               <span>Share this code with contributors</span><code>{groupShareToken}</code>
               <button type="button" onClick={() => {
@@ -1051,9 +1091,11 @@ export default function Home() {
               <span>{dish.name} · ₹{dish.price}</span><button type="button" disabled={groupBusy || !dish.restaurantIsOpen} onClick={() => void addDishToGroup(dish.id)}>{dish.restaurantIsOpen ? "Add" : "Restaurant closed"}</button>
             </div>)}
             {groupCart && <div className="group-cart-summary">
-              <strong>Shared cart · ₹{groupCart.subtotal}</strong>
+              <strong>Shared cart · ₹{groupCart.subtotal}{groupRole === "MEMBER" && groupOwnerName ? ` · Host: ${groupOwnerName}` : ""}</strong>
               {groupCart.items.map((item) => <span key={item.dishId}>{item.quantity} × {item.name}</span>)}
-              <button type="button" disabled={groupBusy} onClick={() => void checkoutGroupCart()}>Use group cart for checkout</button>
+              {groupRole === "MEMBER"
+                ? <span>Only the host ({groupOwnerName || "group owner"}) can check out and pay. Once placed, this order will appear read-only in My Orders for both accounts.</span>
+                : <button type="button" disabled={groupBusy} onClick={() => void checkoutGroupCart()}>Use group cart for checkout</button>}
             </div>}
             {groupNotice && <p className="group-notice" role="status">{groupNotice}</p>}
           </section>
