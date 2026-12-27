@@ -2,7 +2,7 @@ FROM node:22-alpine
 WORKDIR /app
 ENV PORT=3000 HOST=0.0.0.0 NODE_ENV=production
 COPY backend/package*.json ./
-RUN npm ci
+RUN npm ci --include=dev
 COPY backend/prisma ./prisma
 COPY backend/src ./src
 COPY backend/tsconfig.json ./
