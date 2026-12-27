@@ -1,22 +1,45 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: "${POSTGRES_USER:-twiggy}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-twiggy_dev_password}"
+      POSTGRES_DB: "${POSTGRES_DB:-twiggy_genie}"
+    ports:
+      - "5432:5432"
+    volumes:
+      - twiggy-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-twiggy} -d $${POSTGRES_DB:-twiggy_genie}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
   backend:
     build:
       context: .
       dockerfile: backend/Dockerfile
     ports:
       - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
-      DATABASE_URL: "file:/app/backend/prisma/dev.db"
-      JWT_SECRET: "${JWT_SECRET:-development-only-replace-me}"
+      DATABASE_URL: "${DATABASE_URL:-postgresql://twiggy:twiggy_dev_password@postgres:5432/twiggy_genie?schema=public}"
+      DIRECT_URL: "${DIRECT_URL:-postgresql://twiggy:twiggy_dev_password@postgres:5432/twiggy_genie?schema=public}"
+      JWT_SECRET: "${JWT_SECRET:-development-only-replace-me-with-32-plus-chars}"
+      NODE_ENV: "${NODE_ENV:-development}"
       PORT: "3000"
-    volumes:
-      - twiggy-data:/app/backend/prisma
+      HOST: "0.0.0.0"
+      FRONTEND_ORIGIN: "${FRONTEND_ORIGIN:-http://localhost:3001}"
+      ORDER_STATUS_WEBHOOK_SECRET: "${ORDER_STATUS_WEBHOOK_SECRET:-development-webhook-secret-replace-me}"
   frontend:
     build:
       context: ./frontend
+      args:
+        NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-http://localhost:3000}"
     ports:
       - "3001:3000"
-    environment:
-      NEXT_PUBLIC_API_URL: "http://localhost:3000"
+    depends_on:
+      - backend
 volumes:
-  twiggy-data:
+  twiggy-pgdata:

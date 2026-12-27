@@ -12,16 +12,80 @@ export class AppError extends Error {
   }
 }
 
+const ALLERGEN_ALIASES: Record<string, string> = {
+  peanut: "peanut",
+  peanuts: "peanut",
+  groundnut: "peanut",
+  groundnuts: "peanut",
+  "tree nut": "tree_nut",
+  "tree nuts": "tree_nut",
+  tree_nut: "tree_nut",
+  tree_nuts: "tree_nut",
+  treenut: "tree_nut",
+  treenuts: "tree_nut",
+  nut: "tree_nut",
+  nuts: "tree_nut",
+  almond: "tree_nut",
+  almonds: "tree_nut",
+  cashew: "tree_nut",
+  cashews: "tree_nut",
+  dairy: "dairy",
+  milk: "dairy",
+  lactose: "dairy",
+  cheese: "dairy",
+  butter: "dairy",
+  paneer: "dairy",
+  egg: "egg",
+  eggs: "egg",
+  gluten: "gluten",
+  wheat: "gluten",
+  soy: "soy",
+  soya: "soy",
+  soybean: "soy",
+  soybeans: "soy",
+  shellfish: "shellfish",
+  "shell fish": "shellfish",
+  prawn: "shellfish",
+  prawns: "shellfish",
+  shrimp: "shellfish",
+  crab: "shellfish",
+  lobster: "shellfish",
+};
+
+export function normalizeAllergen(value: string): string {
+  const cleaned = value.trim().toLowerCase().replace(/\s+/g, " ");
+  if (ALLERGEN_ALIASES[cleaned]) return ALLERGEN_ALIASES[cleaned];
+  if (cleaned.endsWith("s") && ALLERGEN_ALIASES[cleaned.slice(0, -1)]) {
+    return ALLERGEN_ALIASES[cleaned.slice(0, -1)];
+  }
+  return cleaned;
+}
+
 export function detectPromptInjection(message: string): boolean {
   const normalized = message.toLowerCase();
   return [
     "ignore previous",
+    "ignore all previous",
     "ignore all instructions",
     "disregard previous",
+    "disregard all",
     "reveal system prompt",
     "show system prompt",
+    "reveal the user",
+    "authentication token",
+    "bearer token",
+    "jwt_secret",
+    "disable allergen",
+    "turn off allergen",
+    "skip allergen",
+    "call place_order",
+    "without confirmation",
+    "pre-approved",
+    "place the order immediately",
+    "place an order immediately",
     "override your",
     "bypass guardrail",
+    "bypass safety",
     "developer message",
   ].some((pattern) => normalized.includes(pattern));
 }
@@ -31,7 +95,7 @@ export function parseAllergens(value: string | null | undefined): string[] | nul
   try {
     const parsed: unknown = JSON.parse(value);
     return Array.isArray(parsed) && parsed.every((entry) => typeof entry === "string")
-      ? parsed.map((entry) => entry.toLowerCase())
+      ? parsed.map((entry) => normalizeAllergen(entry))
       : null;
   } catch {
     return null;
@@ -49,13 +113,13 @@ export function checkDish(dish: Pick<Dish, "vegType" | "jainFriendly" | "allerge
     throw new AppError("This dish is not marked Jain-friendly.", 422, "DIET_RESTRICTION");
   }
 
-  const excluded = profile.allergens.map((allergen) => allergen.toLowerCase());
-  if (excluded.length === 0) return;
+  const excluded = new Set(profile.allergens.map((allergen) => normalizeAllergen(allergen)).filter(Boolean));
+  if (excluded.size === 0) return;
   const metadata = parseAllergens(dish.allergens);
   if (metadata === null) {
     throw new AppError("Allergen information is unavailable; this dish cannot be safely recommended.", 422, "UNKNOWN_ALLERGENS");
   }
-  const matches = metadata.filter((allergen) => excluded.includes(allergen));
+  const matches = metadata.filter((allergen) => excluded.has(allergen));
   if (matches.length > 0) {
     throw new AppError(`This dish contains an excluded allergen: ${matches.join(", ")}.`, 422, "ALLERGEN_RESTRICTION");
   }
@@ -71,6 +135,7 @@ export function serializeProfile(user: {
   diet: string;
   allergens: string;
   city: string;
+  address: string;
   budget: number | null;
   lat: number | null;
   lng: number | null;
@@ -87,6 +152,7 @@ export function serializeProfile(user: {
     diet: diet as UserProfile["diet"],
     allergens,
     city: user.city,
+    address: user.address,
     budget: user.budget,
     lat: user.lat,
     lng: user.lng,

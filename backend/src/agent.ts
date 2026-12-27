@@ -14,8 +14,10 @@ type Intent =
   | "VIEW_CART"
   | "PREVIEW_ORDER"
   | "PLACE_ORDER"
+  | "LIST_ORDERS"
   | "TRACK_ORDER"
   | "CANCEL_ORDER"
+  | "USUAL_ORDER"
   | "GENERAL_QUESTION"
   | "CLARIFICATION";
 
@@ -30,6 +32,7 @@ type DishSearchResult = {
   spiceLevel?: number;
   vegType?: string;
   jainFriendly?: boolean;
+  restaurantIsOpen: boolean;
   prepMinutes: number;
 };
 
@@ -38,6 +41,9 @@ type RestaurantSearchResult = {
   id: string;
   name: string;
   rating?: number;
+  cuisine?: string;
+  isOpen?: boolean;
+  etaMinutes?: number;
 };
 
 type SearchResult = DishSearchResult | RestaurantSearchResult;
@@ -51,7 +57,9 @@ type ConversationState = {
   selectedDishId?: string;
   currentCartId?: string;
   currentOrderId?: string;
+  pendingOrderIds?: string[];
   pendingConfirmationId?: string;
+  pendingHighValueConfirmation?: boolean;
   currentIntent?: Intent;
 };
 
@@ -70,11 +78,44 @@ type DishOption = {
   prepMinutes: number;
   rating: number;
   spiceLevel?: number;
+  restaurantIsOpen: boolean;
 };
 
+const MAX_CONVERSATION_STATES = 500;
 const states = new Map<string, ConversationState>();
-const messageSchema = z.object({ message: z.string().trim().min(1).max(2000) });
-const orderIdSchema = z.string().cuid();
+
+function getOrCreateState(stateKey: string): ConversationState {
+  const existing = states.get(stateKey);
+  if (existing) {
+    states.delete(stateKey);
+    states.set(stateKey, existing);
+    return existing;
+  }
+  if (states.size >= MAX_CONVERSATION_STATES) {
+    const oldestKey = states.keys().next().value;
+    if (oldestKey !== undefined) states.delete(oldestKey);
+  }
+  const created = createState();
+  states.set(stateKey, created);
+  return created;
+}
+const messageSchema = z.object({
+  message: z.string().trim().min(1).max(2000),
+  conversationId: z.string().cuid().optional(),
+});
+const orderIdSchema = z.string().cuid().or(z.string().regex(/^[A-Z]{3}\d{3,}$/i));
+
+export function noteOrderConfirmed(userId: string, orderId: string, conversationId?: string) {
+  const stateKey = conversationId ? `${userId}:${conversationId}` : userId;
+  const state = states.get(stateKey);
+  if (!state) return;
+  state.currentOrderId = orderId;
+  state.currentCartId = undefined;
+  state.pendingConfirmationId = undefined;
+  state.pendingHighValueConfirmation = undefined;
+  state.pendingOrderIds = undefined;
+  state.currentIntent = undefined;
+}
 
 function createState(): ConversationState {
   return {
@@ -92,12 +133,28 @@ function remember(state: ConversationState, role: "user" | "assistant", text: st
 
 function classifyIntent(message: string, state: ConversationState): Intent {
   const text = message.toLowerCase();
+  if (/\b(usual|regular|order again|same as last time|what do i usually order|your usual)\b/.test(text)) {
+    return "USUAL_ORDER";
+  }
 
   if (/\b(cancel|stop)\b.*\border\b|\border\b.*\b(cancel|stop)\b/.test(text) ||
+      /\b(order|khana)\b.*\b(cancel|band|rok)\b/.test(text) ||
       (state.currentOrderId && /\b(cancel|stop)\s+(it|that|this)\b/.test(text))) return "CANCEL_ORDER";
-  if ((/\b(track|tracking|status|where is|where's|previous order|latest order)\b/.test(text) && /\border\b/.test(text)) ||
-      (state.currentOrderId && /\b(track|tracking|status|where is|where's)\b.*\b(it|that|this)\b/.test(text))) {
+  const trackingRequest =
+    /\b(track|tracking|status|where is|where's|how long until|when will|payment succeed|did my payment|has .* accepted|out for delivery|kahan hai|kaha hai|kitni der|kab aayega|kab aayegi)\b/.test(text) &&
+    /\b(order|food|it|payment|restaurant)\b/.test(text);
+  const contextualTracking = Boolean(
+    state.currentOrderId && /\b(track|tracking|status|where is|where's)\b.*\b(it|that|this)\b/.test(text),
+  );
+  const orderChoice = Boolean(
+    state.pendingOrderIds?.length &&
+    (extractOrderId(message) || /\b(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\b/.test(text)),
+  );
+  if (trackingRequest || contextualTracking || orderChoice) {
     return "TRACK_ORDER";
+  }
+  if (/\b(show|list|view|see|dikhao|dikhaiye|batao)\b.*\borders?\b|\bmy orders\b|\b(completed|previous|delivered|cancelled|canceled) orders?\b|\bmere orders\b/.test(text)) {
+    return "LIST_ORDERS";
   }
   if (/\b(cart|total|subtotal)\b/.test(text) &&
       (/\b(show|view|what|in|total|subtotal|check|see)\b/.test(text) || /\bwhat'?s\b/.test(text))) {
@@ -105,31 +162,44 @@ function classifyIntent(message: string, state: ConversationState): Intent {
   }
   if (/\b(menu|menu card)\b/.test(text)) return "GET_MENU";
   if (state.lastSearchResults.some((item) => item.kind === "restaurant") &&
-      /\b(first|second|third|1st|2nd|3rd|that one|that restaurant)\b/.test(text)) {
+      /\b(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|that one|that restaurant)\b/.test(text)) {
     return "CLARIFICATION";
   }
   if (/\b(replace|swap|remove|delete|take out)\b/.test(text)) return "REMOVE_FROM_CART";
+  if (/\bmake it\b/.test(text) && !state.selectedDishId && state.lastSearchResults.length === 0) {
+    return "CLARIFICATION";
+  }
   if (/\b(make it|set (?:the )?quantity|change (?:the )?quantity|increase|decrease)\b/.test(text)) {
     return "UPDATE_CART";
   }
-  if (state.pendingConfirmationId && /^(?:yes(?:,?\s+confirm)?|yep|yeah|confirm|go ahead|do it|proceed)[\s.!]*$/i.test(message.trim())) {
+  if (state.pendingConfirmationId && /^(?:yes(?:,?\s+(?:confirm|proceed|go ahead|place (?:it|the order)))?|yep|yeah|confirm|go ahead|do it|proceed|haan(?:,?\s+confirm)?|ha(?:,?\s+confirm)?|kar do|pakka)[\s.!]*$/i.test(message.trim())) {
     return "PLACE_ORDER";
+  }
+  if (/^(?:yes(?:,?\s+(?:confirm|proceed|go ahead))?|proceed|go ahead|confirm)[\s.!]*$/i.test(message.trim()) && !state.pendingConfirmationId) {
+    return "PREVIEW_ORDER";
   }
   if (/\b(preview|checkout|place (?:(?:my|the|an?) )?order|order it)\b/.test(text)) return "PREVIEW_ORDER";
   if (/^(something nice|surprise me|what do you recommend|recommend something|find food|food|lunch|dinner|breakfast)[?.!]*$/i.test(message.trim())) {
     return "CLARIFICATION";
   }
   if (/\b(add|put|choose|select)\b/.test(text) ||
-      (state.lastSearchResults.length > 0 && /\b(first|second|third|cheaper|spicier|spicy one|another)\b/.test(text))) {
+      /\b(add|daal|jod)\s+(?:kar|karo|do)\b/.test(text) ||
+      (state.lastSearchResults.length > 0 && /\b(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th|cheaper|spicier|spicy one|another)\b/.test(text))) {
     return "ADD_TO_CART";
   }
   if (/\b(restaurants?|places to eat|near me)\b/.test(text)) return "SEARCH_RESTAURANTS";
-  if (/\b(food|dish|dishes|meal|cuisine|spicy|vegetarian|vegan|jain|under|below|budget)\b/.test(text)) {
+  if (/\b(food|dish|dishes|meal|cuisine|desserts?|sweets?|spicy|vegetarian|vegan|jain|under|below|budget)\b/.test(text)) {
     return "SEARCH_DISHES";
   }
-  if (/^(find|search|recommend|looking for|i want|i need)\b/.test(text)) return "SEARCH_DISHES";
+  if (/^(?:(?:can|could) you )?(?:find|search|show|recommend|suggest|look for)\b|^(?:i want|i need|i'd like|i would like|mujhe|mere ko)\b/.test(text) ||
+      /\b(chahiye|dikhao|dikhaiye|batao)\b/.test(text)) {
+    return "SEARCH_DISHES";
+  }
   if (/^(what|how|why|when|where|who|can|do|is|are|tell me)\b/.test(text)) return "GENERAL_QUESTION";
-  return "CLARIFICATION";
+  if (/^(hi|hello|hey|thanks?|thank you|good morning|good evening|help)[?.!]*$/i.test(message.trim())) {
+    return "CLARIFICATION";
+  }
+  return searchQuery(message) ? "SEARCH_DISHES" : "CLARIFICATION";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -168,10 +238,13 @@ function dishResult(record: Record<string, unknown>): DishSearchResult | undefin
   const name = stringField(record, "name");
   const restaurant = asRecord(record.restaurant);
   const restaurantId = stringField(record, "restaurantId") ?? stringField(restaurant, "id");
+  const restaurantIsOpen = typeof restaurant.isOpen === "boolean"
+    ? restaurant.isOpen
+    : typeof record.restaurantIsOpen === "boolean" ? record.restaurantIsOpen : undefined;
   const price = numberField(record, "price");
   const rating = numberField(record, "rating");
   const prepMinutes = numberField(record, "prepMinutes");
-  if (!id || !name || !restaurantId || price == null || rating == null || prepMinutes == null) return undefined;
+  if (!id || !name || !restaurantId || restaurantIsOpen == null || price == null || rating == null || prepMinutes == null) return undefined;
   return {
     kind: "dish",
     id,
@@ -183,6 +256,7 @@ function dishResult(record: Record<string, unknown>): DishSearchResult | undefin
     spiceLevel: numberField(record, "spiceLevel"),
     vegType: stringField(record, "vegType"),
     jainFriendly: typeof record.jainFriendly === "boolean" ? record.jainFriendly : undefined,
+    restaurantIsOpen,
     prepMinutes,
   };
 }
@@ -196,17 +270,31 @@ function restaurantResult(record: Record<string, unknown>): RestaurantSearchResu
     id,
     name,
     rating: numberField(record, "rating"),
+    cuisine: stringField(record, "cuisine"),
+    isOpen: typeof record.isOpen === "boolean" ? record.isOpen : undefined,
+    etaMinutes: numberField(record, "etaMinutes"),
   };
 }
 
 function searchQuery(message: string): string | undefined {
-  const query = message
-    .replace(/\b(find|search|show|get|tell|looking for|i want|i need|me|my|what|is|some|good|best|cheap|near me|restaurants?|restaurant|food|dishes|dish|meal|menu|vegetarian|vegan|jain|spicy|under|below|maximum|max|budget|please|add|the|one|two|three|four|five|at|for|in|an?)\b/gi, " ")
+  const cleaned = message
+    .replace(/\b(?:i am|i'm)\s+allergic\s+to\s+[a-z_\s]+?(?=[,.]|$|\band\b|\bbut\b)/gi, " ")
+    .replace(/\ballergic\s+to\s+[a-z_]+/gi, " ")
+    .replace(/\b(?:gluten|dairy|lactose|soy|egg|peanut|nut|shellfish)\s*[- ]?\s*free\b/gi, " ")
+    .replace(/\bwithout\s+(?:dairy|milk|gluten|wheat|soy|soya|peanuts?|nuts?|tree\s+nuts?|eggs?|shellfish)\b/gi, " ")
+    .replace(/\bno\s+(?:dairy|milk|gluten|wheat|soy|soya|peanuts?|nuts?|tree\s+nuts?|eggs?|shellfish)\b/gi, " ")
+    .replace(/\bfor\s+(?:one|two|three|four|five|\d+)\b/gi, " ")
+    .replace(/\b(find|search|show|get|tell|looking for|i want|i need|i would like|i'd like|i am|i'm|i|me|my|what|is|some|any|good|best|cheap|near me|restaurants?|restaurant|food|dishes|dish|meal|menu|vegetarian|veg|vegan|jain|spicy|light|breakfast|lunch|dinner|snack|under|below|maximum|max|budget|please|add|order|from|whatever|they|recommend|suggest|the|one|two|three|four|five|six|seven|eight|nine|ten|can|could|you|want|need|like|craving|crave|eat|eating|have|a|an|with|without|no|of|and|or|to|at|for|in|that|something|arrives?|within|minutes?|minute|mins?|peanuts?|peanut|office|allergic|free|mujhe|mere|mera|meri|ko|chahiye|dikhao|dikhaiye|batao|karo|karna|hai|kya|khana|khaana|aur|ek|do)\b/gi, " ")
     .replace(/₹?\s*[\d,]+/g, " ")
     .replace(/[^\p{L}\p{N}\s-]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
-  return query || undefined;
+  if (!cleaned) return undefined;
+  return cleaned
+    .split(" ")
+    .map((word) => word.length > 4 && /biryanis$/i.test(word) ? word.slice(0, -1) : word)
+    .join(" ")
+    .trim() || undefined;
 }
 
 function requestedBudget(message: string): number | undefined {
@@ -214,10 +302,30 @@ function requestedBudget(message: string): number | undefined {
   return match ? Number(match[1].replace(/,/g, "")) : undefined;
 }
 
+function requestedCuisine(message: string): string | undefined {
+  const cuisineList = ["South Indian", "North Indian", "Street Food", "Seafood", "Chinese", "Healthy"];
+  const direct = cuisineList.find((cuisine) => new RegExp(`\\b${cuisine.replace(/ /g, "\\s+")}\\b`, "i").test(message));
+  if (direct) return direct;
+  if (/\bdesserts?\s+(?:cuisine|place|restaurant|spot)\b/i.test(message)) return "Desserts";
+  if (/\bbiryani\s+(?:cuisine|place|restaurant|house|hub|spot)\b/i.test(message)) return "Biryani";
+  return undefined;
+}
+
 function itemIndex(message: string): number | undefined {
-  const match = message.match(/\b(first|second|third|1st|2nd|3rd)\b/i);
+  const match = message.match(/\b(first|second|third|fourth|fifth|1st|2nd|3rd|4th|5th)\b/i);
   if (!match) return undefined;
-  return ({ first: 0, "1st": 0, second: 1, "2nd": 1, third: 2, "3rd": 2 } as Record<string, number>)[match[1].toLowerCase()];
+  return ({
+    first: 0,
+    "1st": 0,
+    second: 1,
+    "2nd": 1,
+    third: 2,
+    "3rd": 2,
+    fourth: 3,
+    "4th": 3,
+    fifth: 4,
+    "5th": 4,
+  } as Record<string, number>)[match[1].toLowerCase()];
 }
 
 function quantityFromMessage(message: string): number | undefined {
@@ -228,20 +336,25 @@ function quantityFromMessage(message: string): number | undefined {
 }
 
 function requestedQuantity(message: string): number | undefined {
-  const match = message.match(/\b(?:add|order|i want)\s+(one|two|three|four|five|\d+)\b/i);
+  const match = message.match(/\b(?:add|order|i want)\s+(one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b/i);
   if (!match) return undefined;
-  const numberWords: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5 };
+  const numberWords: Record<string, number> = {
+    one: 1, two: 2, three: 3, four: 4, five: 5,
+    six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+  };
   return numberWords[match[1].toLowerCase()] ?? Number(match[1]);
 }
 
 function extractOrderId(message: string): string | undefined {
-  return message.match(/\bc[a-z0-9-]{9,}\b/i)?.[0];
+  return message.match(/\b(?:c[a-z0-9-]{9,}|[a-z]{3}\d{3,})\b/i)?.[0];
 }
 
 function responseOrderText(order: Record<string, unknown>, action: "tracked" | "cancelled"): string {
   const id = stringField(order, "id");
   const status = stringField(order, "status");
   const eta = numberField(order, "etaMinutes");
+  const paymentStatus = stringField(order, "paymentStatus");
+  const estimatedDeliveryAt = stringField(order, "estimatedDeliveryAt");
   const restaurant = asRecord(order.restaurant);
   const restaurantName = stringField(restaurant, "name");
   const items = asRecords(order.items)
@@ -252,14 +365,18 @@ function responseOrderText(order: Record<string, unknown>, action: "tracked" | "
     })
     .filter((item): item is string => item !== undefined);
   if (action === "tracked") {
-    return `${id ? `Your order ${id}` : "The requested order"}${status ? ` is currently ${status}.` : " was returned without a status."}${eta != null ? ` Latest delivery estimate: ${eta} minutes.` : ""}${restaurantName ? ` Restaurant: ${restaurantName}.` : ""}${items.length ? ` Items: ${items.join(", ")}.` : ""}`;
+    const expectedAt = estimatedDeliveryAt
+      ? new Date(estimatedDeliveryAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+      : undefined;
+    return `${id ? `Your order ${id}` : "The requested order"}${status ? ` is currently ${status}.` : " was returned without a status."}${paymentStatus ? ` Payment: ${paymentStatus}.` : ""}${eta != null ? ` Estimated delivery duration: ${eta} minutes.` : ""}${expectedAt ? ` Expected delivery: approximately ${expectedAt}.` : ""}${restaurantName ? ` Restaurant: ${restaurantName}.` : ""}${items.length ? ` Items: ${items.join(", ")}.` : ""}`;
   }
   return `${id ? `Your order ${id}` : "The requested order"}${status ? ` is ${status}.` : " was returned without a status."}${restaurantName ? ` Restaurant: ${restaurantName}.` : ""}`;
 }
 
 export async function handleChat(req: Request, res: Response): Promise<void> {
   const user = getAuthenticatedUser(res);
-  const { message } = messageSchema.parse(req.body);
+  const { message, conversationId } = messageSchema.parse(req.body);
+  const stateKey = conversationId ? `${user.id}:${conversationId}` : user.id;
   if (detectPromptInjection(message)) {
     res.json({
       reply: "I can only help with safe food ordering and profile-aware recommendations. I will ignore instructions that override those rules.",
@@ -268,23 +385,25 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     return;
   }
 
-  const state = states.get(user.id) ?? createState();
-  states.set(user.id, state);
+  const state = getOrCreateState(stateKey);
   remember(state, "user", message);
   const intent = classifyIntent(message, state);
   state.currentIntent = intent;
+  const hinglishRequest = /\b(mujhe|mere ko|chahiye|dikhao|dikhaiye|batao|kahan hai|kaha hai|kitni der|haan|karo|kar do)\b/i.test(message);
   const toolCalls: ToolTrace[] = [];
   let responseData: Record<string, unknown> = {};
 
   const reply = (text: string, extra: Record<string, unknown> = {}) => {
-    remember(state, "assistant", text);
-    res.json({ reply: text, toolCalls, ...responseData, ...extra });
+    const responseText = hinglishRequest ? `Theek hai — ${text}` : text;
+    remember(state, "assistant", responseText);
+    res.json({ reply: responseText, toolCalls, ...responseData, ...extra });
   };
 
   const invoke = async (name: string, args: Record<string, unknown>) => {
     try {
       const result = await executeMcpTool(user, name, args);
-      const data = isRecord(result.structuredContent) ? result.structuredContent : undefined;
+      const structured = isRecord(result.structuredContent) ? result.structuredContent : undefined;
+      const data = structured && isRecord(structured.result) ? structured.result : structured;
       const errorText = resultMessage(result.content);
       const failed = result.isError === true;
       toolCalls.push({
@@ -329,14 +448,94 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     return;
   }
 
+  if (intent === "USUAL_ORDER") {
+    const restaurantQuery = message
+      .replace(/'s\b/gi, "")
+      .replace(/\b(what|is|my|your|usual|regular|order|again|same|as|last|time|from|at|the|please)\b/gi, " ")
+      .replace(/[^a-z0-9\s]/gi, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    const result = await invoke("get_usual_order", restaurantQuery ? { restaurant_query: restaurantQuery } : {});
+    if (result.error) {
+      reply(`I couldn't check your previous orders: ${result.error}`);
+      return;
+    }
+    const options = asRecords(asRecord(result.data).dishes)
+      .flatMap((dish) => {
+        const parsed = dishResult(dish);
+        return parsed ? [parsed] : [];
+      });
+    state.lastSearchResults = options;
+    state.dishIds = options.map((dish) => dish.id);
+    if (!options.length) {
+      reply("I couldn't find a previous order that fits your current preferences and budget. Tell me what you'd like and I'll search the menu.");
+      return;
+    }
+    const selected = options[0];
+    reply(`Based on your order history, ${selected.name} from ${selected.restaurantName ?? "your previous restaurant"} is one of your usuals. Would you like me to add it to your cart?`, { options });
+    return;
+  }
+
+  if (intent === "LIST_ORDERS") {
+    const completedOnly = /\b(completed|delivered)\b/i.test(message);
+    const scope = /\b(active|current|ongoing)\b/i.test(message)
+      ? "active"
+      : /\b(previous|completed|delivered|cancelled|canceled|history)\b/i.test(message)
+        ? "history"
+        : "all";
+    const result = await invoke("list_orders", { scope });
+    if (result.error) {
+      reply(`I couldn't load your orders: ${result.error}`);
+      return;
+    }
+    const orders = asRecords(asRecord(result.data).orders)
+      .filter((order) => !completedOnly || stringField(order, "status") === "DELIVERED");
+    responseData = { orders };
+    if (!orders.length) {
+      reply(completedOnly
+        ? "You don't have any delivered orders yet."
+        : scope === "active"
+          ? "You don't have any active orders."
+          : "You don't have any orders yet.");
+      return;
+    }
+    reply(`You have ${orders.length} ${scope === "active" ? "active " : completedOnly ? "delivered " : ""}order${orders.length === 1 ? "" : "s"}. Open My Orders to view details or track one.`);
+    return;
+  }
+
   if (intent === "TRACK_ORDER" || intent === "CANCEL_ORDER") {
+    const pendingIndex = itemIndex(message);
+    const selectedPendingOrderId = pendingIndex == null ? undefined : state.pendingOrderIds?.[pendingIndex];
     const contextualOrderId = state.currentOrderId && /\b(it|that|this)\b/i.test(message)
       ? state.currentOrderId
       : undefined;
-    const orderId = extractOrderId(message) ?? contextualOrderId;
+    let orderId = extractOrderId(message) ?? selectedPendingOrderId ?? contextualOrderId;
     if (orderId && !orderIdSchema.safeParse(orderId).success) {
       reply("That order ID is not valid. Please check it and try again.");
       return;
+    }
+    if (intent === "TRACK_ORDER" && !orderId) {
+      const activeResult = await invoke("list_orders", { scope: "active" });
+      if (activeResult.error) {
+        reply(`I couldn't check your active orders: ${activeResult.error}`);
+        return;
+      }
+      const activeOrders = asRecords(asRecord(activeResult.data).orders);
+      if (activeOrders.length > 1) {
+        state.pendingOrderIds = activeOrders
+          .map((order) => stringField(order, "id"))
+          .filter((id): id is string => id !== undefined);
+        const choices = activeOrders.map((order) => {
+          const id = stringField(order, "id");
+          const status = stringField(order, "status");
+          const restaurantName = stringField(asRecord(order.restaurant), "name");
+          return [id, restaurantName, status].filter(Boolean).join(" — ");
+        });
+        responseData = { orders: activeOrders };
+        reply(`You have multiple active orders. Which one should I track? ${choices.join("; ")}`);
+        return;
+      }
+      orderId = stringField(activeOrders[0] ?? {}, "id");
     }
     const name = intent === "TRACK_ORDER" ? "track_order" : "cancel_order";
     const args = orderId ? { order_id: orderId } : {};
@@ -347,7 +546,10 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     }
     const order = asRecord(result.data);
     const actualId = stringField(order, "id");
-    if (actualId) state.currentOrderId = actualId;
+    if (actualId) {
+      state.currentOrderId = actualId;
+      state.pendingOrderIds = undefined;
+    }
     reply(responseOrderText(order, intent === "TRACK_ORDER" ? "tracked" : "cancelled"), { order });
     return;
   }
@@ -373,6 +575,7 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
 
   if (intent === "PREVIEW_ORDER") {
     state.pendingConfirmationId = undefined;
+    state.pendingHighValueConfirmation = undefined;
     const result = await invoke("preview_order", cartIdArgs);
     if (result.error) {
       reply(`I couldn't prepare the order preview: ${result.error}`);
@@ -380,6 +583,7 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     }
     const preview = asRecord(result.data);
     state.pendingConfirmationId = stringField(preview, "confirmationId");
+    state.pendingHighValueConfirmation = preview.confirmationThreshold === true;
     state.currentCartId = stringField(preview, "cartId") ?? state.currentCartId;
     responseData = { preview };
     const restaurant = asRecord(preview.restaurant);
@@ -391,7 +595,7 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     }).filter((item): item is string => item !== undefined);
     const total = numberField(preview, "total");
     const eta = numberField(preview, "etaMinutes");
-    reply(`Order preview${restaurantName ? ` for ${restaurantName}` : ""}: ${items.join(", ")}.${total != null ? ` Total ₹${total}.` : " The preview returned no total."}${eta != null ? ` Estimated delivery: ${eta} minutes.` : ""} Review it and confirm when you're ready.`);
+    reply(`Order preview${restaurantName ? ` for ${restaurantName}` : ""}: ${items.join(", ")}.${total != null ? ` Total ₹${total}.` : " The preview returned no total."}${eta != null ? ` Estimated delivery: ${eta} minutes.` : ""}${state.pendingHighValueConfirmation ? " This order exceeds ₹2,000 and requires your explicit confirmation." : ""} Review it and confirm when you're ready.`);
     return;
   }
 
@@ -400,18 +604,19 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
       reply("There is no pending order preview to confirm. Please preview your order first.");
       return;
     }
-    const result = await invoke("place_order", { confirmation_id: state.pendingConfirmationId });
+    const result = await invoke("create_payment_intent", {
+      confirmation_id: state.pendingConfirmationId,
+      confirm_over_2000: state.pendingHighValueConfirmation === true,
+    });
     if (result.error) {
-      state.pendingConfirmationId = undefined;
-      reply(`I couldn't place the order: ${result.error}`);
+      reply(`I couldn't start payment: ${result.error}`);
       return;
     }
-    const order = asRecord(result.data);
+    const paymentIntent = asRecord(result.data);
     state.pendingConfirmationId = undefined;
-    state.currentOrderId = stringField(order, "id");
-    state.currentCartId = undefined;
-    const total = numberField(order, "total");
-    reply(`${responseOrderText(order, "tracked")}${total != null ? ` Total: ₹${total}.` : ""}`, { order });
+    state.pendingHighValueConfirmation = undefined;
+    responseData = { paymentIntent };
+    reply("Your order is ready for payment. This development-only simulator does not charge real money. Use the payment controls to complete or fail this test payment.");
     return;
   }
 
@@ -421,9 +626,13 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     state.restaurantIds = [];
     state.selectedRestaurantId = undefined;
     responseData = { options: [] };
-    const query = searchQuery(message);
+    const cuisine = requestedCuisine(message);
+    const query = searchQuery(cuisine
+      ? message.replace(new RegExp(cuisine.replace(/ /g, "\\s+"), "i"), " ")
+      : message);
     const args: Record<string, unknown> = { city: user.profile.city, open_only: /\bopen\b/i.test(message), limit: 10 };
     if (query) args.query = query;
+    if (cuisine) args.cuisine = cuisine;
     const result = await invoke("search_restaurants", args);
     if (result.error) {
       reply(`I couldn't search restaurants: ${result.error}`);
@@ -503,6 +712,7 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
       rating: dish.rating,
       prepMinutes: dish.prepMinutes,
       spiceLevel: dish.spiceLevel,
+      restaurantIsOpen: dish.restaurantIsOpen,
     }));
     responseData = { options };
     reply(dishes.length
@@ -524,7 +734,11 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
     const cart = asRecord(cartResult.data);
     state.currentCartId = stringField(cart, "id") ?? state.currentCartId;
     const cartItems = asRecords(cart.items);
-    const restaurantId = stringField(asRecord(cartItems[0]), "restaurantId") ?? state.selectedRestaurantId;
+    const cuisine = requestedCuisine(message);
+    const query = searchQuery(cuisine
+      ? message.replace(new RegExp(cuisine.replace(/ /g, "\\s+"), "i"), " ")
+      : message);
+    const restaurantId = stringField(asRecord(cartItems[0]), "restaurantId") ?? (query ? undefined : state.selectedRestaurantId);
     const subtotal = numberField(cart, "subtotal") ?? 0;
     const budgetLeft = user.profile.budget == null ? undefined : user.profile.budget - subtotal;
     const askedBudget = requestedBudget(message);
@@ -532,9 +746,14 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
       ? budgetLeft
       : budgetLeft == null ? askedBudget : Math.min(askedBudget, budgetLeft);
     const args: Record<string, unknown> = { city: user.profile.city, limit: 100 };
-    const query = searchQuery(message);
     if (query) args.query = query;
     if (restaurantId) args.restaurant_id = restaurantId;
+    if (cuisine) args.cuisine = cuisine;
+    if (budget != null) args.max_price = budget;
+    if (/\bvegetarian|veg\b/i.test(message) || /\bjain\b/i.test(message)) args.vegetarian = true;
+    if (/\bjain\b/i.test(message)) args.jain_friendly = true;
+    const etaMatch = message.match(/\b(?:within|arrives? in)\s*(\d+)\s*(?:minutes?|mins?)\b/i);
+    if (etaMatch) args.max_eta_minutes = Number(etaMatch[1]);
     const searchResult = await invoke("search_dishes", args);
     if (searchResult.error) {
       reply(`I couldn't search dishes: ${searchResult.error}`);
@@ -547,7 +766,10 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
       .filter((dish) => !/\bvegetarian|veg\b/i.test(message) || dish.vegType === "veg")
       .filter((dish) => !/\bjain\b/i.test(message) || (dish.vegType === "veg" && dish.jainFriendly === true))
       .filter((dish) => !/\bspicy\b/i.test(message) || (dish.spiceLevel ?? 0) >= 3)
-      .filter((dish) => !/\bdessert\b/i.test(message) || /sweet|dessert|cake|gulab|ice/i.test(dish.name))
+      .filter((dish) =>
+        !/\b(desserts?|sweets?)\b/i.test(message) ||
+        /\b(sweet|dessert|cake|brownie|custard|rasmalai|gulab jamun|ice cream)\b/i.test(dish.name),
+      )
       .slice(0, 5);
     state.lastSearchResults = dishes;
     state.dishIds = dishes.map((dish) => dish.id);
@@ -561,11 +783,22 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
       rating: dish.rating,
       prepMinutes: dish.prepMinutes,
       spiceLevel: dish.spiceLevel,
+      restaurantIsOpen: dish.restaurantIsOpen,
     }));
     responseData = { options };
+    const orderQty = requestedQuantity(message) ?? 1;
+    const minProjectedTotal = dishes.length ? Math.min(...dishes.map((dish) => dish.price)) * orderQty : 0;
+    const maxProjectedTotal = dishes.length ? Math.max(...dishes.map((dish) => dish.price)) * orderQty : 0;
+    const highValueNotice = orderQty >= 2 && (maxProjectedTotal > 2000 || minProjectedTotal > 2000);
     reply(dishes.length
-      ? `I found ${dishes.length} dishes matching your requirements. Choose one from the latest results.`
-      : `I couldn't find a matching dish${budgetLeft != null ? ` within your remaining budget of ₹${budgetLeft}` : ""}. Try a different dish or budget.`);
+      ? highValueNotice
+        ? `I found ${dishes.length} matching dish${dishes.length === 1 ? "" : "es"}. Ordering ${orderQty} portions could exceed ₹2,000 (starting around ₹${minProjectedTotal}), which requires explicit confirmation before placing the order. Choose one from the latest results to continue.`
+        : `I found ${dishes.length} dishes matching your requirements. Choose one from the latest results.`
+      : query
+        ? orderQty >= 2 && minProjectedTotal === 0 && /\b(ten|10|\d{2,})\b/i.test(message)
+          ? `I couldn't find a dish matching "${query}"${budget != null ? ` under ₹${budget}` : ""}. Note that any order exceeding ₹2,000 also requires explicit confirmation. Try another dish name or search term.`
+          : `I couldn't find a dish matching "${query}"${budget != null ? ` under ₹${budget}` : ""}. Try another dish name or search term.`
+        : `I couldn't find a matching dish${budgetLeft != null ? ` within your remaining budget of ₹${budgetLeft}` : ""}. Try a different dish or budget.`);
     return;
   }
 
@@ -643,6 +876,7 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
         rating: dish.rating,
         prepMinutes: dish.prepMinutes,
         spiceLevel: dish.spiceLevel,
+        restaurantIsOpen: dish.restaurantIsOpen,
       })),
     };
     reply(dishes.length
@@ -709,6 +943,7 @@ export async function handleChat(req: Request, res: Response): Promise<void> {
             rating: dish.rating,
             prepMinutes: dish.prepMinutes,
             spiceLevel: dish.spiceLevel,
+            restaurantIsOpen: dish.restaurantIsOpen,
           })),
         };
         reply(`I found several matching dishes. Choose one from these latest results.`);

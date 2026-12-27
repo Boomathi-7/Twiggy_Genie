@@ -1,12 +1,13 @@
 FROM node:22-alpine
 WORKDIR /app
-ENV DATABASE_URL="file:./dev.db" PORT=3000 NODE_ENV=production
+ENV PORT=3000 HOST=0.0.0.0 NODE_ENV=production
 COPY backend/package*.json ./
 RUN npm ci
 COPY backend/prisma ./prisma
 COPY backend/src ./src
 COPY backend/tsconfig.json ./
-COPY dataset /dataset
+COPY dataset /app/dataset
 RUN npx prisma generate && npm run build
 EXPOSE 3000
-CMD ["sh", "-c", "npx prisma db push && npm run db:seed && npm start"]
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 CMD node -e "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+CMD ["sh", "-c", "npx prisma migrate deploy && npm run db:seed && npm start"]
