@@ -28,7 +28,7 @@ export const profileSchema = z.object({
   allergens: z.array(z.string().trim().min(1)).default([]),
   city: z.string().trim().min(1).default("Bengaluru"),
   address: z.string().trim().optional().default(""),
-  budget: z.number().int().positive().nullable().optional(),
+  budget: z.number().int().min(0).nullable().optional(),
   lat: z.number().min(-90).max(90).nullable().optional(),
   lng: z.number().min(-180).max(180).nullable().optional(),
 }).refine((value) => (value.lat == null) === (value.lng == null), {
@@ -70,7 +70,7 @@ export async function createEvalToken(input: unknown) {
     allergens: z.array(z.string().trim().min(1)).optional(),
     city: z.string().trim().min(1).optional(),
     address: z.string().trim().optional(),
-    budget: z.number().int().positive().nullable().optional(),
+    budget: z.number().int().min(0).nullable().optional(),
     lat: z.number().min(-90).max(90).nullable().optional(),
     lng: z.number().min(-180).max(180).nullable().optional(),
   });
@@ -153,7 +153,7 @@ export async function updateUserProfile(userId: string, input: unknown) {
     allergens: z.array(z.string().trim().min(1)).optional(),
     city: z.string().trim().min(1).optional(),
     address: z.string().trim().optional(),
-    budget: z.number().int().positive().nullable().optional(),
+    budget: z.number().int().min(0).nullable().optional(),
     lat: z.number().min(-90).max(90).nullable().optional(),
     lng: z.number().min(-180).max(180).nullable().optional(),
   });

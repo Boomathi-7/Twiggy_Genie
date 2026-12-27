@@ -901,7 +901,7 @@ export async function verifyDevelopmentPayment(
     return { status: PaymentStatus.FAILED, paymentId: result.id, message: "The simulated payment failed. No order was placed." };
   }
 
-  const order = await withSerializableRetry(() => prisma.$transaction(async (tx) => {
+  const orderResult = await withSerializableRetry(() => prisma.$transaction(async (tx) => {
     const payment = await tx.payment.findUnique({
       where: { id: ownedPayment.id },
       include: {
@@ -922,6 +922,19 @@ export async function verifyDevelopmentPayment(
     const { restaurant, subtotal } = await assertValidConfirmation(confirmation, user, now, tx);
     if (payment.amount !== subtotal) {
       throw new AppError("The payment amount does not match the current order total.", 409, "PAYMENT_AMOUNT_MISMATCH");
+    }
+    const dbUser = await tx.user.findUnique({ where: { id: user.id }, select: { budget: true } });
+    if (!dbUser) throw new AppError("User not found.", 404, "USER_NOT_FOUND");
+    let remainingBudget: number | null = dbUser.budget;
+    if (dbUser.budget !== null) {
+      const deducted = await tx.user.updateMany({
+        where: { id: user.id, budget: { gte: subtotal } },
+        data: { budget: { decrement: subtotal } },
+      });
+      if (deducted.count !== 1) {
+        throw new AppError(`Cart total ₹${subtotal} exceeds your remaining budget of ₹${dbUser.budget}.`, 422, "BUDGET_EXCEEDED");
+      }
+      remainingBudget = dbUser.budget - subtotal;
     }
     const consumed = await tx.confirmation.updateMany({
       where: { id: confirmation.id, userId: user.id, consumedAt: null, expiresAt: { gt: now } },
@@ -1011,14 +1024,19 @@ export async function verifyDevelopmentPayment(
       include: ORDER_INCLUDE,
     });
     if (!result) throw new AppError("The order could not be loaded after payment.", 500, "ORDER_LOAD_FAILED");
-    return result;
+    return { order: result, remainingBudget };
   }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }));
 
+  const order = "order" in orderResult ? orderResult.order : orderResult;
+  const remainingBudget = "remainingBudget" in orderResult
+    ? orderResult.remainingBudget
+    : (await prisma.user.findUnique({ where: { id: user.id }, select: { budget: true } }))?.budget ?? null;
   publishOrderUpdate(user.id, order.id);
   return {
     status: PaymentStatus.SUCCEEDED,
     paymentId: ownedPayment.id,
     order: presentOrder(order, user.id),
+    remainingBudget,
     confirmationMessage: `Your order has been confirmed! Your food is expected to arrive in approximately ${order.etaMinutes} minutes.`,
   };
 }
@@ -1229,6 +1247,12 @@ export async function applyOrderStatusUpdate(orderId: string, nextStatus: OrderS
       notification.message,
       now,
     );
+    if (nextStatus === OrderStatus.CANCELLED && current.paymentStatus === PaymentStatus.SUCCEEDED) {
+      await tx.user.updateMany({
+        where: { id: current.userId, budget: { not: null } },
+        data: { budget: { increment: current.total } },
+      });
+    }
     if (nextStatus === OrderStatus.DELIVERED || nextStatus === OrderStatus.CANCELLED) {
       await tx.deliveryReminder.updateMany({
         where: { orderId, status: DeliveryReminderStatus.SCHEDULED },
@@ -1271,6 +1295,12 @@ export async function cancelOrder(userId: string, orderId: string) {
       where: { orderId: order.id, status: DeliveryReminderStatus.SCHEDULED },
       data: { status: DeliveryReminderStatus.SKIPPED },
     });
+    if (order.paymentStatus === PaymentStatus.SUCCEEDED) {
+      await tx.user.updateMany({
+        where: { id: userId, budget: { not: null } },
+        data: { budget: { increment: order.total } },
+      });
+    }
     await createOrderNotification(
       tx,
       userId,

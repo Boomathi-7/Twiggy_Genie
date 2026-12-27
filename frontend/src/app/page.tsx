@@ -745,6 +745,9 @@ export default function Home() {
         const order = data.order as Order;
         setCart({ restaurant: null, items: [], subtotal: 0 });
         setPreview(null);
+        if (typeof data.remainingBudget === "number" || data.remainingBudget === null) {
+          setProfile((current) => current ? { ...current, budget: data.remainingBudget } : current);
+        }
         void appendAssistantMessage(`${data.confirmationMessage} Order ID: ${order.id}.`);
         setActiveView("orders");
         setOrderTab("ACTIVE");
@@ -1042,7 +1045,7 @@ export default function Home() {
             <label>Diet preference<select value={profile.diet} onChange={(event) => setProfile({ ...profile, diet: event.target.value as UserProfile["diet"] })}>
               <option value="any">No restriction</option><option value="veg">Vegetarian</option><option value="egg">Egg</option><option value="eggetarian">Eggetarian</option><option value="nonveg">Non-vegetarian</option><option value="jain">Jain</option>
             </select></label>
-            <label>Default budget (₹)<input type="number" min="1" step="1" value={profile.budget ?? ""} onChange={(event) => setProfile({ ...profile, budget: event.target.value ? Number(event.target.value) : null })} /></label>
+            <label>Budget balance (₹)<input type="number" min="0" step="1" value={profile.budget ?? ""} onChange={(event) => setProfile({ ...profile, budget: event.target.value ? Number(event.target.value) : null })} /></label>
             <label>City<input required value={profile.city} onChange={(event) => setProfile({ ...profile, city: event.target.value })} /></label>
             <label>Allergens<input value={profile.allergens.join(", ")} onChange={(event) => setProfile({ ...profile, allergens: event.target.value.split(",").map((item) => item.trim()).filter(Boolean) })} placeholder="For example: peanuts, dairy" /></label>
             <label className="profile-wide-field">Delivery address<input value={profile.address} onChange={(event) => setProfile({ ...profile, address: event.target.value })} /></label>
@@ -1127,7 +1130,7 @@ export default function Home() {
         {!cart?.items.length ? <div className="empty-cart"><div><ShoppingBag size={30} /></div><strong>Your cart is empty</strong><span>Ask Genie to find your next meal.</span></div> : <>
           {cart.restaurant && <div className="restaurant-name"><div className="restaurant-icon"><UtensilsCrossed size={18} /></div><div><strong>{cart.restaurant.name}</strong><span>{preview ? `ETA ~${preview.etaMinutes} min` : "ETA shown at preview"}</span></div></div>}
           <div className="cart-items">{cart.items.map((item) => <div className="cart-item" key={item.dishId}><div className="cart-thumb"><UtensilsCrossed size={17} /></div><div className="cart-item-main"><strong>{item.name}</strong><span>₹{item.unitPrice} each</span><button className="remove-item" onClick={() => void removeItem(item.dishId)}>Remove</button></div><div className="quantity"><button aria-label={`Decrease ${item.name}`} onClick={() => void changeQuantity(item.dishId, item.quantity - 1)}><Minus size={12} /></button><b>{item.quantity}</b><button aria-label={`Increase ${item.name}`} onClick={() => void changeQuantity(item.dishId, item.quantity + 1)}><Plus size={12} /></button></div></div>)}</div>
-          <div className="cart-summary"><div><span>Subtotal</span><b>₹{cart.subtotal}</b></div><div><span>Delivery fee</span><b>Included</b></div><div className="grand-total"><span>To pay</span><b>₹{cart.subtotal}</b></div></div>
+          <div className="cart-summary"><div><span>Subtotal</span><b>₹{cart.subtotal}</b></div><div><span>Delivery fee</span><b>Included</b></div>{profile?.budget != null && <div><span>Remaining budget</span><b>₹{Math.max(0, profile.budget - cart.subtotal)}</b></div>}<div className="grand-total"><span>To pay</span><b>₹{cart.subtotal}</b></div></div>
         </>}
         {preview && <div className="preview"><div className="preview-title"><strong>Order preview</strong><span>{preview.etaMinutes} min</span></div>{preview.items.map((item, idx) => <div className="preview-row" key={`${item.name}-${idx}`}><span>{item.quantity}× {item.name}</span><b>₹{item.unitPrice * item.quantity}</b></div>)}{preview.confirmationThreshold && <p className="threshold">This order is over ₹2,000 and needs explicit confirmation.</p>}<button className="confirm-button" onClick={() => void send("Yes, confirm")}>Confirm & place order</button></div>}
           {cart?.items.length && !preview ? <button className="checkout-button" onClick={() => void send("Preview order")}>Preview order <ChevronRight size={17} /></button> : null}

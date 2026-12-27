@@ -548,4 +548,28 @@ describe("Security, edge cases, and MCP interoperability", () => {
     expect((await request(app).get("/api/orders").set(outsiderAuth)).body.orders).toHaveLength(0);
     expect((await request(app).get(`/api/orders/${orderId}/track`).set(outsiderAuth)).status).toBe(404);
   });
+
+  it("deducts finite budget atomically on successful order and refunds on cancellation", async () => {
+    const user = await createUser({ diet: "veg", budget: 500 });
+    const auth = { Authorization: `Bearer ${user.token}` };
+
+    // Add D0001 (₹343) and complete payment
+    expect((await request(app).post("/api/cart/items").set(auth).send({ dishId: "D0001", quantity: 1 })).status).toBe(200);
+    const preview = await request(app).post("/api/cart/preview").set(auth).send({});
+    const intent = await request(app).post("/api/payments/intent").set(auth).send({ confirmationId: preview.body.confirmationId });
+    const paid = await request(app).post("/api/payments/verify").set(auth).send({ paymentId: intent.body.paymentId, outcome: "success" });
+    expect(paid.status).toBe(200);
+    expect(paid.body.remainingBudget).toBe(157);
+    expect((await request(app).get("/api/profile").set(auth)).body.profile.budget).toBe(157);
+
+    // Ordering another D0001 (₹343) now exceeds remaining ₹157 balance
+    const overBudget = await request(app).post("/api/cart/items").set(auth).send({ dishId: "D0001", quantity: 1 });
+    expect(overBudget.status).toBe(422);
+    expect(overBudget.body.error).toBe("BUDGET_EXCEEDED");
+
+    // Cancelling the paid order refunds ₹343 back to ₹500
+    const cancelled = await request(app).post(`/api/orders/${paid.body.order.id}/cancel`).set(auth).send({});
+    expect(cancelled.status).toBe(200);
+    expect((await request(app).get("/api/profile").set(auth)).body.profile.budget).toBe(500);
+  });
 });
